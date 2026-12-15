@@ -446,16 +446,16 @@ public class Loader {
             Config.PreloadMod preloadMod = e.getValue();
             String javaPkgName = JavaModInfo.javaPkgNameFrom(preloadMod.infPath());
             if (Utils.isBlank(javaPkgName)) {
-                Logger.warn("Preload mod '" + id + "': cannot read javaPkgName from " + preloadMod.infPath() + "; removing.");
-                PreloadMods.remove(id);
+                // Usually a Workshop update in progress or a moved version folder. Keep the entry:
+                // the normal load pass refreshes its paths, and drops it if the mod is disabled.
+                Logger.warn("Preload mod '" + id + "': cannot read javaPkgName from " + preloadMod.infPath() + "; skipping this launch.");
                 continue;
             }
             try {
                 Path jarCanonicalPath = preloadMod.jarPath().toRealPath();
                 Logger.info("Preloading pkg '" + javaPkgName + "' from " + jarCanonicalPath);
                 if (!Files.isRegularFile(jarCanonicalPath)) {
-                    Logger.warn("Preload pkg '" + javaPkgName + "': JAR not found at " + jarCanonicalPath + "; removing.");
-                    PreloadMods.remove(id);
+                    Logger.warn("Preload pkg '" + javaPkgName + "': JAR not found at " + jarCanonicalPath + "; skipping this launch.");
                     continue;
                 }
                 if (!PreloadMods.hasManifestPreload(jarCanonicalPath)) {
@@ -465,8 +465,7 @@ public class Loader {
                 }
                 entries.add(new PreloadEntry(id, javaPkgName, jarCanonicalPath, Utils.sha256Hex(jarCanonicalPath), JavaModInfo.workshopItemIdFromInfPath(preloadMod.infPath())));
             } catch (IOException ex) {
-                Logger.warn("Preload pkg '" + javaPkgName + "': cannot resolve JAR path " + preloadMod.jarPath() + "; removing.");
-                PreloadMods.remove(id);
+                Logger.warn("Preload pkg '" + javaPkgName + "': cannot resolve JAR path " + preloadMod.jarPath() + "; skipping this launch.");
             }
         }
         if (entries.isEmpty()) return;
@@ -479,6 +478,12 @@ public class Loader {
             if (zbsBlocked(zbsResult)) {
                 Logger.warn("Preload pkg '" + entry.javaPkgName() + "': ZBS check failed (" + zbsResult.blockReason() + "); skipping.");
                 PreloadMods.remove(entry.id());
+                continue;
+            }
+            if (zbsResult != ZBSVerifier.CheckResult.DISABLED && !zbsResult.flags().has(MF_SIGNED)) {
+                // Preload requires a verified signature. Without one (e.g. the .zbs went missing) the
+                // JAR goes through the normal load and approval instead; keep the entry.
+                Logger.warn("Preload pkg '" + entry.javaPkgName() + "': no verified signature this launch; loading it with the other mods instead.");
                 continue;
             }
             loadJar(entry.canJarPath(), entry.javaPkgName(), entry.hash(), Phase.PREMAIN);
@@ -864,6 +869,13 @@ public class Loader {
                         PreloadMods.add(ctx.modId, jModInfo.infPath(), ctx.jarPath);
                     }
                     continue;
+                }
+                if (Boolean.TRUE.equals(decision) && !ctx.steamBanned && zbs.valid()
+                        && jModInfo.javaPreload() && PreloadMods.hasManifestPreload(ctx.jarPath)) {
+                    // Approving a preload JAR approves its preload (the dialog has no separate choice).
+                    // Restore the entry if an earlier launch dropped it or a Workshop update moved it;
+                    // add() is a no-op when the entry is already current.
+                    PreloadMods.add(ctx.modId, jModInfo.infPath(), ctx.jarPath);
                 }
                 if (!g_forceApprovalDialog && !ctx.steamBanned) {
                     if (decision != null) continue;

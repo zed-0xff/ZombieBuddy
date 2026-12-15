@@ -85,6 +85,20 @@ Controls whether mods without ZBS signatures are allowed.
 
 ---
 
+### profile_keys_ttl_days
+
+Signing keys read from authors' Steam profiles (`JavaModZBS:`) are cached in `profile_keys.json` in the config directory, so a flaky profile page does not block a mod that verified before.
+
+| Value | Description |
+|-------|-------------|
+| `30` | (default) Refresh a cached key from Steam after 30 days; keep using it if the refresh fails |
+| `N` | Refresh after N days |
+| `0` | Ask Steam every time; the cached key is only a fallback |
+
+Cached keys older than 90 days are ignored until a refresh succeeds, whatever this is set to. Keys from `authors.json` are not affected.
+
+---
+
 ### frontend
 
 Selects the UI for Java mod approval dialogs.

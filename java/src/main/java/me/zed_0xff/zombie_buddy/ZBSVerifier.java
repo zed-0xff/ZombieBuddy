@@ -28,7 +28,8 @@ import java.util.regex.Pattern;
 /**
  * Verifies {@code .jar.zbs} sidecars signed with Ed25519 (see ZModUnbork Gradle {@code signJarZBS}).
  * The sidecar has three lines ({@code signature} is 128 hex chars); {@code SteamID64} must be SteamID64 (17-digit account id).
- * The Ed25519 public key (64 hex) is read from the author's Steam profile page as {@code JavaModZBS:...} (profile summary).
+ * The Ed25519 public key (64 hex) comes from the known authors list, or else from the author's Steam profile page as
+ * {@code JavaModZBS:...} (profile summary), cached on disk by {@link ProfileKeyCache}.
  */
 public final class ZBSVerifier {
 
@@ -170,26 +171,83 @@ public final class ZBSVerifier {
                 return new InvalidSignature(sid, "Declared SteamID64 does not match Workshop item uploader.");
             }
         }
-        List<String> pubHexes = knownJavaModZBSHexes(sid, knownAuthors);
-        String keySource = "known authors list";
-        if (pubHexes.isEmpty()) {
-            keySource = "Steam profile";
-            try {
-                pubHexes = fetchJavaModZBSHexesFromSteam(sid);
-            } catch (Exception e) {
-                return new VerificationError(sid, e.getMessage(), Collections.emptyList());
-            }
-            if (pubHexes.isEmpty()) {
-                return new VerificationError(
-                    sid,
-                    "Could not find JavaModZBS:<64 hex> on Steam profile — add it to your profile summary.",
-                    pubHexes
-                );
+        if (jarSha256Hex == null) {
+            return new VerificationError(sid, "Missing JAR hash.", Collections.emptyList());
+        }
+        String canonical = "ZBS:" + sid.value() + ":" + jarSha256Hex.toLowerCase(Locale.ROOT);
+        byte[] msg = canonical.getBytes(StandardCharsets.UTF_8);
+
+        List<String> knownKeys = knownJavaModZBSHexes(sid, knownAuthors);
+        if (!knownKeys.isEmpty()) {
+            return verifyWithKeys(sid, msg, sig, knownKeys, "known authors list");
+        }
+        return verifyWithProfileKeys(sid, msg, sig);
+    }
+
+    /** Fetches the {@code JavaModZBS} keys from an author's Steam profile; replaceable in tests. */
+    @FunctionalInterface
+    interface ProfileKeyFetcher {
+        List<String> fetch(SteamID64 sid) throws IOException;
+    }
+
+    static ProfileKeyFetcher profileKeyFetcher = ZBSVerifier::fetchJavaModZBSHexesFromSteam;
+    static long profileRetryDelayMs = 1000;
+
+    private static final String NO_PROFILE_KEY =
+        "Could not find JavaModZBS:<64 hex> on Steam profile — add it to your profile summary.";
+
+    /**
+     * Keys from Steam profiles are cached on disk ({@link ProfileKeyCache}). Steam is only
+     * asked when there is no cached key, the cached key does not verify this JAR (the author
+     * may have rotated keys), or the cache entry is older than its TTL. A failed or key-less
+     * Steam response never discards a cached key.
+     */
+    private static Verification verifyWithProfileKeys(SteamID64 sid, byte[] msg, byte[] sig) {
+        ProfileKeyCache.Entry cached = ProfileKeyCache.get(sid);
+        boolean stale = cached != null && cached.isStale(System.currentTimeMillis(), ProfileKeyCache.ttlMs());
+
+        Verification fromCache = null;
+        if (cached != null && !stale) {
+            fromCache = verifyWithKeys(sid, msg, sig, cached.keys, "cached Steam profile keys");
+            if (fromCache instanceof ValidSignature) {
+                return fromCache;
             }
         }
+
+        List<String> liveKeys = null;
+        String fetchError = null;
+        for (int attempt = 1; attempt <= 2 && (liveKeys == null || liveKeys.isEmpty()); attempt++) {
+            if (attempt > 1) {
+                Logger.info("ZBS: retrying Steam profile for " + sid + " (" + (fetchError != null ? fetchError : "no JavaModZBS key on page") + ")");
+                sleepQuietly(profileRetryDelayMs);
+            }
+            try {
+                liveKeys = profileKeyFetcher.fetch(sid);
+                fetchError = null;
+            } catch (Exception e) {
+                liveKeys = null;
+                fetchError = e.getMessage();
+            }
+        }
+
+        if (liveKeys != null && !liveKeys.isEmpty()) {
+            ProfileKeyCache.put(sid, liveKeys);
+            return verifyWithKeys(sid, msg, sig, liveKeys, "Steam profile");
+        }
+
+        if (cached != null) {
+            Logger.warn("ZBS: Steam profile for " + sid + " unavailable (" +
+                (fetchError != null ? fetchError : "no JavaModZBS key on page") + "); using cached keys");
+            return fromCache != null ? fromCache : verifyWithKeys(sid, msg, sig, cached.keys, "cached Steam profile keys");
+        }
+        if (fetchError != null) {
+            return new VerificationError(sid, fetchError, Collections.emptyList());
+        }
+        return new VerificationError(sid, NO_PROFILE_KEY, Collections.emptyList());
+    }
+
+    private static Verification verifyWithKeys(SteamID64 sid, byte[] msg, byte[] sig, List<String> pubHexes, String keySource) {
         try {
-            String canonical = "ZBS:" + sid.value() + ":" + jarSha256Hex.toLowerCase(Locale.ROOT);
-            byte[] msg = canonical.getBytes(StandardCharsets.UTF_8);
             HexFormat hexFormat = HexFormat.of();
             for (String pubHex : pubHexes) {
                 byte[] pubRaw;
@@ -205,14 +263,22 @@ public final class ZBSVerifier {
                 Ed25519Signer signer = new Ed25519Signer();
                 signer.init(false, pub);
                 signer.update(msg, 0, msg.length);
-                boolean ok = signer.verifySignature(sig);
-                if (ok) {
+                if (signer.verifySignature(sig)) {
                     return new ValidSignature(sid, pubHexes);
                 }
             }
             return new InvalidSignature(sid, "Invalid signature — JAR may have been tampered with.", pubHexes);
         } catch (Exception e) {
             return new VerificationError(sid, e.getMessage(), pubHexes);
+        }
+    }
+
+    private static void sleepQuietly(long ms) {
+        if (ms <= 0) return;
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -258,8 +324,18 @@ public final class ZBSVerifier {
                 throw new IOException("Could not load Steam profile (HTTP " + code + ").");
             }
             body = resp.body();
-            SteamWorkshop.putCachedBody(url, "", body);
+            List<String> keys = parseJavaModZBSHexes(body);
+            if (!keys.isEmpty()) {
+                // A page without the key is usually Steam serving a partial or error page;
+                // caching it would make every later check in this session fail too.
+                SteamWorkshop.putCachedBody(url, "", body);
+            }
+            return keys;
         }
+        return parseJavaModZBSHexes(body);
+    }
+
+    private static List<String> parseJavaModZBSHexes(String body) {
         LinkedHashSet<String> keys = new LinkedHashSet<>();
         Matcher m = JAVA_MOD_ZBS_IN_HTML.matcher(body);
         while (m.find()) {
