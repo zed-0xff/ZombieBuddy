@@ -99,6 +99,19 @@ Cached keys older than 90 days are ignored until a refresh succeeds, whatever th
 
 ---
 
+### unverifiable_signatures
+
+What to do with a signed JAR whose signature cannot be checked at all, e.g. the author's Steam profile shows no `JavaModZBS:` key or cannot be loaded, and nothing is cached.
+
+| Value | Description |
+|-------|-------------|
+| `block` | (default) Block it, like an invalid signature |
+| `unsigned` | Treat it as unsigned: it loads if this exact JAR is approved, but gets no trusted-author or preload privileges |
+
+Has no effect with `allow_unsigned_mods=false`. Signatures that fail verification are always blocked.
+
+---
+
 ### frontend
 
 Selects the UI for Java mod approval dialogs.

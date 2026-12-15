@@ -109,11 +109,24 @@ public final class ZBSVerifier {
 
         if (valid) {
             return new CheckResult(new ModFlags(MF_VALID | MF_SIGNED), zbs.sid, uploaderID, notice, null, zbs);
+        } else if (zbs instanceof VerificationError && allowUnsignedMods && unverifiableAsUnsigned()) {
+            // The signature could not be checked (no key on the profile, Steam unreachable) rather
+            // than failing the check: handle the JAR like an unsigned one, so the per-hash approval
+            // decides. Invalid signatures and uploader mismatches still block.
+            Logger.warn("ZBS: could not verify " + jarPath + " (" + zbs.detailedMessage + "); treating it as unsigned");
+            return new CheckResult(new ModFlags(MF_VALID), zbs.sid, uploaderID,
+                "Signature not verified, treated as unsigned: " + notice, null, zbs);
         } else {
             return new CheckResult(new ModFlags(MF_SIGNED), zbs.sid, uploaderID, notice, "invalid ZBS: " + zbs.detailedMessage, zbs);
         }
     }
 
+
+    /** {@code unverifiable_signatures=unsigned}: see {@link #check}. Default {@code block}. */
+    static boolean unverifiableAsUnsigned() {
+        String v = Agent.arguments.get("unverifiable_signatures");
+        return v != null && v.trim().equalsIgnoreCase("unsigned");
+    }
 
     /**
      * Format a raw ZBS verification result for UI display.

@@ -332,6 +332,67 @@ class ZBSVerifierTest {
         return System.currentTimeMillis() - days * 24L * 60 * 60 * 1000;
     }
 
+    @Test
+    void check_blocksUnverifiableSignatureByDefault() throws Exception {
+        SignedFixture fixture = signedFixture(AUTHOR_ID);
+        steamReturns(List.of());
+
+        ZBSVerifier.CheckResult result = ZBSVerifier.check(
+            fixture.jarPath, fixture.jarHash, WORKSHOP_ID, false, true, Map.of(), Map.of());
+
+        assertFalse(result.flags().has(MF_VALID));
+        assertNotNull(result.blockReason());
+    }
+
+    @Test
+    void check_treatsUnverifiableSignatureAsUnsignedWhenEnabled() throws Exception {
+        SignedFixture fixture = signedFixture(AUTHOR_ID);
+        steamReturns(List.of());
+        Agent.arguments.put("unverifiable_signatures", "unsigned");
+        try {
+            ZBSVerifier.CheckResult result = ZBSVerifier.check(
+                fixture.jarPath, fixture.jarHash, WORKSHOP_ID, false, true, Map.of(), Map.of());
+
+            assertTrue(result.flags().has(MF_VALID));
+            assertFalse(result.flags().has(MF_SIGNED));
+            assertNull(result.blockReason());
+            assertInstanceOf(ZBSVerifier.VerificationError.class, result.verification());
+        } finally {
+            Agent.arguments.remove("unverifiable_signatures");
+        }
+    }
+
+    @Test
+    void check_unverifiableStillBlocksWhenUnsignedModsAreNotAllowed() throws Exception {
+        SignedFixture fixture = signedFixture(AUTHOR_ID);
+        steamFails("HTTP 429");
+        Agent.arguments.put("unverifiable_signatures", "unsigned");
+        try {
+            ZBSVerifier.CheckResult result = ZBSVerifier.check(
+                fixture.jarPath, fixture.jarHash, WORKSHOP_ID, false, false, Map.of(), Map.of());
+
+            assertFalse(result.flags().has(MF_VALID));
+        } finally {
+            Agent.arguments.remove("unverifiable_signatures");
+        }
+    }
+
+    @Test
+    void check_invalidSignatureStillBlocksWhenEnabled() throws Exception {
+        SignedFixture fixture = signedFixture(AUTHOR_ID);
+        Agent.arguments.put("unverifiable_signatures", "unsigned");
+        try {
+            ZBSVerifier.CheckResult result = ZBSVerifier.check(
+                fixture.jarPath, "0".repeat(64), WORKSHOP_ID, false, true, Map.of(),
+                knownAuthors(AUTHOR_ID, fixture.publicKeyHex));
+
+            assertFalse(result.flags().has(MF_VALID));
+            assertTrue(result.blockReason().startsWith("invalid ZBS:"));
+        } finally {
+            Agent.arguments.remove("unverifiable_signatures");
+        }
+    }
+
     private ZBSVerifier.Verification verifyWithoutKnownAuthors(SignedFixture fixture) {
         return ZBSVerifier.verify(fixture.jarPath, fixture.zbsPath, fixture.jarHash, AUTHOR_ID, Map.of());
     }
